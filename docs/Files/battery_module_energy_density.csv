@@ -1,0 +1,12 @@
+chemistry,energy_density_module,unit,source
+LFP,0.195042,kWh / kg module,"Material_content_new.xlsx (sheet average_density), recovered from the saved output of capacity_segment_motorEnergy.ipynb"
+NCA,0.232006,kWh / kg module,"Material_content_new.xlsx (sheet average_density), recovered from the saved output of capacity_segment_motorEnergy.ipynb"
+NCM111,0.202628,kWh / kg module,"Material_content_new.xlsx (sheet average_density), recovered from the saved output of capacity_segment_motorEnergy.ipynb"
+NCM523,0.205861,kWh / kg module,"Material_content_new.xlsx (sheet average_density), recovered from the saved output of capacity_segment_motorEnergy.ipynb"
+NCM622,0.222471,kWh / kg module,"Material_content_new.xlsx (sheet average_density), recovered from the saved output of capacity_segment_motorEnergy.ipynb"
+NCM622-Graphite (Si),,kWh / kg module,missing: not in the published data
+NCM811-Graphite (Si),,kWh / kg module,missing: not in the published data
+NCM955-Graphite (Si),,kWh / kg module,missing: not in the published data
+Li-Air,,kWh / kg module,missing: not in the published data
+Li-Sulphur,,kWh / kg module,missing: not in the published data
+Non-Li,,kWh / kg module,missing: not in the published data

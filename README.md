@@ -16,7 +16,10 @@ Below you can find a decription of the data and folders included in this reposit
     - SI: Contains all plots generated from the MATILDA model that are included in the SI.
 5) MATILDA.py is the main script that runs the dynamic stock model based on the parameters. The functions that generate the relevant plots are defined at the end of the script and need to be called for them to execute. This also applies to the long lifetime and battery reuse and replacement scenarios.
     - The input data files as numpy arrays are provided openly in the following repository: https://doi.org/10.5281/zenodo.7252047 
-    - To run the model, the files need to be downloaded and the path to read them in MATILDA needs to be updated as indicated in the code
+    - To run the model, download all files into one folder and either place it as `data/` in this repository or set the environment variable `MATILDA_DATA_PATH` to it. Run the script from the repository root.
+    - Figures are saved in `results/`, numpy model outputs in `results/model_output/` (or `MATILDA_OUTPUT_PATH`) and exported tables in `results/exported_data/`.
+    - `batteryCapacity.npy` is not part of the Zenodo data. If it is missing, it is regenerated from `Material_content_new.xlsx` (if placed in the data folder) or from `docs/Files/battery_module_energy_density.csv`. Some chemistries have no published value in that file; their capacity is set to 0 with a warning until a value is added.
+    - The battery replacement and long lifetime results used by several plotting functions are loaded only when needed; run `model_case_6()` and `model_long_lt()` first to create them.
 6) product_component_model.py and ODYM_Classes.py: Needed to compute the stock dynamics. The product_component_model presented here is an extention to the framework presented by Aguilar Lopez at al. here: https://doi.org/10.1111/jiec.13316 
 7) requirements.txt: Requierments needed to run the model
 8) visualizations: Running dashboard.py allows the user to initialize a dynamic and interactive visualization tool to explore all of the scenarios included in MATILDA. They can be reached by going to the following site in a web browser while running the script: http://127.0.0.1:8050/

@@ -1,0 +1,6 @@
+# Input data from Zenodo (https://doi.org/10.5281/zenodo.7252047)
+data/
+# Generated model outputs and exported tables
+results/model_output/
+results/exported_data/
+__pycache__/
