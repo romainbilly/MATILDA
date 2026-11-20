@@ -482,202 +482,187 @@ MaTrace_System.StockDict['E_6']   = msc.Stock(Name = 'xEV in-use stock', P_Res =
 MaTrace_System.StockDict['Ed_6']  = msc.Stock(Name = 'xEV stock change', P_Res = 6, Type = 1,
                                               Indices = 'z,S,a,R,r,e,t', Values=None)
 
-MaTrace_System.Initialize_FlowValues()  # Assign empty arrays to flows according to dimensions.
-MaTrace_System.Initialize_StockValues() # Assign empty arrays to flows according to dimensions.
-
-
-#%%
 '''
-In the following part of the code, the stock dynamics are computed. 
+Flows and stocks resolved by age-cohort for batteries (index c), and placeholders that are never filled, are part of
+the system description above, but they are not stored: storing them for all scenarios would need ~950 GB of memory.
+run_model() below computes the model one vehicle stock and EV penetration scenario at a time and only keeps the
+results aggregated over cohorts, which is all that the analysis and plotting functions use.
+'''
+NOT_STORED = ['dS_3',
+              'M_1_2', 'M_3_4_tc', 'M_4_5', 'M_3_5', 'M_5_3', 'M_C_3', 'dM_3',
+              'B_1_2', 'B_3_4_tc', 'B_4_5', 'B_3_5', 'B_5_3', 'B_C_3', 'dB_3',
+              'P_1_2', 'P_3_4_tc', 'P_4_5', 'P_3_5', 'P_5_3', 'P_5_6', 'P_1_6', 'P_6_7', 'P_7_8', 'P_5_8',
+              'P_C_3', 'dP_3', 'dP_6', 'P_C_6',
+              'E_1_2', 'E_5_3', 'E_1_6', 'E_8_0', 'E_primary_Inflows', 'Ed_3', 'E_6', 'Ed_6']
+for key in NOT_STORED:
+    MaTrace_System.FlowDict.pop(key, None)
+    MaTrace_System.StockDict.pop(key, None)
+
+# Cohort-resolved results needed by export_slb_stock() and calculate_capacities(), stored aggregated over cohorts
+COHORT_AGGREGATES = {'SLB_deg': 'z,S,a,R,V,b,t',  # SLB module stock (P_C_6) weighted by the degradation of each cohort
+                     'SLB_cap': 'z,S,a,R,V,b,t',  # SLB module stock (P_C_6) times the module energy density (Capacity)
+                     'V2G_cap': 'z,S,a,V,g,t'}    # Battery stock in vehicles (B_C_3) times the module energy density
+
+'''
+In the following part of the code, the stock dynamics are computed.
 We use an addaptation of the product-component-model to differentiate
 the stock by drive train and calcuate the inflows and outflows accordingly.
 
-All layers are quantified for the vehicle system. 
+All layers are quantified for the vehicle system.
 '''
-lt_cm  = np.array([12])
-sd_cm  = np.array([5])
+r_global = IndexTable.Classification[IndexTable.index.get_loc('Region')].Items.index('GLOBAL')
+r = r_global # region calculated by the model and used by the plotting functions
+# Numbering of the drive trains (ICE, BEV, PHEV, OTH) in the outputs of pcm.ProductComponentModel.multiple_stocks
+DRIVE_TRAIN_MODEL_INDEX = {0: 2, 1: 1, 2: 3, 3: 4}
 
-r=5 #choose the regions to be calculated-. 5 is GLOBAL
-cap = np.zeros((NS, Nr, Ng, Ns, Nb, Nt))
-for z in range(Nz):
+def _indices(name):
+    if name in COHORT_AGGREGATES:
+        return COHORT_AGGREGATES[name].split(',')
+    item = MaTrace_System.FlowDict[name] if name in MaTrace_System.FlowDict else MaTrace_System.StockDict[name]
+    return item.Indices.split(',')
+
+def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outputs=None):
+    '''
+    Computes all layers of the model for every vehicle stock (z) and EV penetration (S) scenario, one (z,S) pair at a
+    time, for the GLOBAL region. Results are identical to computing the full cohort-resolved system at once, but
+    flows by cohort are summed over cohorts as soon as they are computed, so memory use stays small.
+        lt_cm_mean, lt_cm_sd: battery lifetime (normal distribution, years)
+        replacement_rate, reuse_rate: battery replacement and reuse coefficients of the product-component model
+        outputs: names of the flows/stocks of MaTrace_System and/or of COHORT_AGGREGATES to return
+    Returns a dictionary {name: array} with the same dimensions as in MaTrace_System (all regions, only
+    GLOBAL is filled).
+    '''
+    if outputs is None: # everything except the capacity layer, which is filled by calculate_capacities()
+        outputs = [name for name in list(MaTrace_System.FlowDict) + list(MaTrace_System.StockDict) + list(COHORT_AGGREGATES)
+                   if not name.startswith('C_')]
+    sizes = dict(zip(IndexTable.IndexLetter, IndexTable.IndexSize))
+    results = {name: np.zeros([sizes[i] for i in _indices(name)]) for name in outputs}
+    P = MaTrace_System.ParameterDict
+    seg, chem, weight = P['Segment_shares'].Values, P['Battery_chemistry_shares'].Values, P['Battery_Weight'].Values
+    parts, mat, reuse = P['Battery_Parts'].Values, P['Materials'].Values, P['Reuse_rate'].Values
+    eff, degradation, capacity = P['Recycling_efficiency'].Values, P['Degradation'].Values, P['Capacity'].Values
+    lt_slb = np.array([6]) # We could have different lifetimes for the different chemistries
+    sd_slb = np.array([2])
+    for z in range(Nz):
         for S in range(NS):
-            for g in [0,1,2,3]:
-                # Define model parameters
-                Model   =   pcm.ProductComponentModel(t = range(0,Nt), s_pr = MaTrace_System.ParameterDict['Vehicle_stock'].Values[z,r,:]/1000, lt_pr = {'Type': 'Normal', 'Mean': np.array([16]), 'StdDev': np.array([4]) }, \
-                    lt_cm = {'Type': 'Normal', 'Mean': lt_cm, 'StdDev': sd_cm}, replacement_coeff=0, reuse_coeff=0)
-                # Compute stock dynamics
-                Model.multiple_stocks(shares= MaTrace_System.ParameterDict['Drive_train_shares'].Values[S,:,:])
-                '''
-                Since all the stock dynamics are calculated in the multiple_stocks model, we need to assign the correct
-                values to each drive train. 
-                '''
-                # Assign values to BEVs
-                if g == 1: 
-                    # Calculate vehicle flows
-                    MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc1_pr.copy())
-                    MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                    MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i1_pr.copy())
-                    MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc1_pr.copy())
-                
-                    # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                    MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                        ,Model.sc1_cm.copy()))
-                    MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    # Battery inflows within car
-                    MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                    # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                    MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                        Model.i1_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]
-                # Assign values to PHEVs
-                if g == 2: 
-                    # Calculate vehicle flows
-                    MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc3_pr.copy())
-                    MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                    MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i3_pr.copy())
-                    MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc3_pr.copy())
-                
-                    # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                    MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                        ,Model.sc3_cm.copy()))
-                    MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    # Battery inflows within car
-                    MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                    # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                    MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                        Model.i3_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]          
-                # Assign values to ICEs
-                if g == 0: 
-                    # Calculate vehicle flows
-                    MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc2_pr.copy())
-                    MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                    MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i2_pr.copy())
-                    MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc2_pr.copy())
-                
-                    # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                    MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                        ,Model.sc2_cm.copy()))
-                    MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    # Battery inflows within car
-                    MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                    # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                    MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                        Model.i2_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]
-                # Assign values to OTH
-                if g == 3: 
-                    # Calculate vehicle flows
-                    MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc4_pr.copy())
-                    MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                    MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i4_pr.copy())
-                    MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc4_pr.copy())
-                
-                    #Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                    MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                        ,Model.sc4_cm.copy()))
-                    MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    # Battery inflows within car
-                    MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                    # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                    MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                        Model.i4_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]         
-                
-                MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:]   = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:])
-                MaTrace_System.FlowDict['M_3_4'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbtc->aVsbt', MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:])
-                # Batteries after vehicle has been dismantled
-                MaTrace_System.FlowDict['M_4_5'].Values[z,S,:,:,r,g,:,:,:,:]      = MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] 
-                # Battery by weight layer: Multiply the numbers by the weight factor for each chemistry and size
-                # Stocks
-                MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('sb,aVsbtc->aVsbtc', MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:] , MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                MaTrace_System.StockDict['B_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                MaTrace_System.FlowDict['B_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbt,sb->aVsbt', MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                MaTrace_System.FlowDict['B_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbt,sb->aVsbt', MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:]   = np.einsum('aVsbtc,sb->aVsbtc', MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                MaTrace_System.FlowDict['B_3_4'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbtc->aVsbt', MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] )
-                MaTrace_System.FlowDict['B_4_5'].Values[z,S,:,:,r,g,:,:,:,:]      = MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] 
-            
-                ### Battery parts layer
-                MaTrace_System.StockDict['P_C_3'].Values[z,S,:,:,r,g,:,:,:,:,:]   = np.einsum('sbp,aVsbtc->aVsbptc', MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:] , MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                MaTrace_System.StockDict['P_3'].Values[z,S,:,:,r,g,:,:,:,:]       = np.einsum('aVsbptc->aVsbpt', MaTrace_System.StockDict['P_C_3'].Values[z,S,:,:,r,g,:,:,:,:,:])
-                MaTrace_System.FlowDict['P_1_3'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbc,sbp->aVsbpc', MaTrace_System.FlowDict['B_1_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:]) 
-                MaTrace_System.FlowDict['P_2_3'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbc,sbp->aVsbpc', MaTrace_System.FlowDict['B_2_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:]) 
-                MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:] = np.einsum('aVsbtc,sbp->aVsbptc', MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:])
-                MaTrace_System.FlowDict['P_3_4'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbptc->aVsbpt', MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:])
-                MaTrace_System.FlowDict['P_4_5'].Values[z,S,:,:,r,g,:,:,:,:,:]    = MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:]
-                
-                '''
-                We calculate the flows of battery modules into reuse. Sicne the casing and other battery parts are assumed to go directly into recyling, 
-                we just write this loop for the modules with index 0 and separately define that all other battery parts go to recycling. 
-                We also consider batteries that caused vehicle outflows, as the requirements here are lower. 
+            Mylog.info('run_model: stock scenario {}, EV penetration scenario {}'.format(z, S))
+            T = {} # results of this (z,S) pair, with the indices of MaTrace_System without z, S and r
+            T['S_C_3'] = np.zeros((NV, Ng, Ns, Nt, Nc))
+            T['F_2_3'] = np.zeros((NV, Ng, Ns, Nt))
+            T['F_3_4'] = np.zeros((NV, Ng, Ns, Nt, Nc))
+            for name in ['M_3', 'M_1_3', 'M_2_3', 'M_3_4']:
+                T[name] = np.zeros((Na, NV, Ng, Ns, Nb, Nt))
+            T['V2G_cap'] = np.zeros((Na, NV, Ng, Nt))
+            for g in range(Ng):
+                # Define model parameters and compute stock dynamics.
+                # NOTE: multiple_stocks() renormalises the BEV and PHEV rows of the shares it receives in place, so every
+                # call changes ParameterDict['Drive_train_shares']. To keep the published results, the model is computed
+                # once per drive train and in the same order as in the original code.
+                Model = pcm.ProductComponentModel(t = range(0,Nt), s_pr = P['Vehicle_stock'].Values[z,r,:]/1000, lt_pr = {'Type': 'Normal', 'Mean': np.array([16]), 'StdDev': np.array([4]) }, \
+                    lt_cm = {'Type': 'Normal', 'Mean': np.array([lt_cm_mean]), 'StdDev': np.array([lt_cm_sd])}, replacement_coeff=replacement_rate, reuse_coeff=reuse_rate)
+                Model.multiple_stocks(shares= P['Drive_train_shares'].Values[S,:,:])
+                k = DRIVE_TRAIN_MODEL_INDEX[g]
+                sc_pr, i_pr, oc_pr = getattr(Model, 'sc%d_pr' % k), getattr(Model, 'i%d_pr' % k), getattr(Model, 'oc%d_pr' % k)
+                sc_cm, i_cm = getattr(Model, 'sc%d_cm' % k), getattr(Model, 'i%d_cm' % k)
+                # Vehicle flows
+                T['S_C_3'][:,g] = np.einsum('Vsc,tc->Vstc', seg[:,g,:,:], sc_pr)
+                T['F_2_3'][:,g] = np.einsum('Vsc,c->Vsc', seg[:,g,:,:], i_pr)
+                T['F_3_4'][:,g] = np.einsum('Vsc,tc->Vstc', seg[:,g,:,:], oc_pr)
+                # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock (M_C_3 summed over c)
+                T['M_3'][:,:,g] = np.einsum('abc,Vsc,tc->aVsbt', chem[:,g,:,:], seg[:,g,:,:], sc_cm, optimize=True)
+                # Battery inflows within car
+                T['M_2_3'][:,:,g] = np.einsum('abt,Vst->aVsbt', chem[:,g,:,:], T['F_2_3'][:,g])
+                # Battery replacements: Total battery inflows minus inflows of batteries in cars
+                T['M_1_3'][:,:,g] = np.einsum('abc,Vsc->aVsbc', chem[:,g,:,:], np.einsum('Vsc,c->Vsc', seg[:,g,:,:], i_cm)) - T['M_2_3'][:,:,g]
+                # Battery outflows (M_3_4_tc summed over c)
+                T['M_3_4'][:,:,g] = np.einsum('abc,Vstc->aVsbt', chem[:,g,:,:], T['F_3_4'][:,g], optimize=True)
+                # Battery capacity in vehicles for V2G (B_C_3 times the energy density, summed over s, b and c)
+                T['V2G_cap'][:,:,g] = np.einsum('abc,Vsc,tc,sb,bc->aVt', chem[:,g,:,:], seg[:,g,:,:], sc_cm, weight[g,:,:], capacity[:,0,:], optimize=True)
+            T['S_3'] = T['S_C_3'].sum(axis=-1)
+            # Battery by weight layer: Multiply the numbers by the weight factor for each chemistry and size
+            for m, b_name in [('M_3', 'B_3'), ('M_1_3', 'B_1_3'), ('M_2_3', 'B_2_3'), ('M_3_4', 'B_3_4')]:
+                T[b_name] = np.einsum('aVgsbt,gsb->aVgsbt', T[m], weight)
+            ### Battery parts layer
+            for b_name, p_name in [('B_3', 'P_3'), ('B_1_3', 'P_1_3'), ('B_2_3', 'P_2_3'), ('B_3_4', 'P_3_4')]:
+                T[p_name] = np.einsum('aVgsbt,gsbp->aVgsbpt', T[b_name], parts)
+            '''
+            We calculate the flows of battery modules into reuse. Sicne the casing and other battery parts are assumed to go directly into recyling,
+            we just write this for the modules with index 0 and separately define that all other battery parts go to recycling.
+            We also consider batteries that caused vehicle outflows, as the requirements here are lower.
+            The reuse rate depends on the year of outflow (t), so the flows can be summed over cohorts first.
+            '''
+            inflows_slb = np.einsum('Rbt,aVgsbt->aRVgbt', reuse, T['P_3_4'][:,:,:,:,:,0,:]) # P_5_6 for the modules, summed over cohorts
+            '''
+            Since the batteries are moving from being used in transport to being used in stationary storage, the "lifetime" is no longer the same.
+            In transportation, we define the lifetime to be the time that the battery is still useful for that purpose, which is widely considered
+            to be until it reaches 80% of its initial capacity. The distribution of the lifetime helps us account for batteries that are more
+            intensely used than others, but by the time of outflow they should all have more or less the same capacity of around 80%.
 
-                '''
-                # Calculate inflows to SLB only for the modules. We consider batteries that came from failed vehicles as well
-                MaTrace_System.FlowDict['P_5_6'].Values[z,S,:,:,:,r,g,:,0,:,:]  = np.einsum('Rbt,aVsbtc->aRVbtc', MaTrace_System.ParameterDict['Reuse_rate'].Values[:,:,:], \
-                    MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,0,:,:]) 
+            Therefore, the remaining second life can be approximated with a normal distribution that would have an initial capacity of 80% and would
+            follow its own degradation curve.
+            '''
+            T['P_6'] = np.zeros((Na, NR, NV, Nb, Np, Nt))
+            outflows_slb = np.zeros((Na, NR, NV, Ng, Nb, Nt)) # P_6_7 for the modules, summed over cohorts
+            T['SLB_deg'] = np.zeros((Na, NR, NV, Nb, Nt))
+            T['SLB_cap'] = np.zeros((Na, NR, NV, Nb, Nt))
+            for a in range(Na):
+                for R in range(NR):
+                    for b in range(Nb):
+                        for V in range(NV):
+                            for g in [1,2]: # Only BEV, PHEV
+                                if not inflows_slb[a,R,V,g,b,:].any():
+                                    continue # no batteries of this chemistry: stock and outflows are zero
+                                slb_model = dsm.DynamicStockModel(t=range(0,Nt), lt={'Type': 'Normal', 'Mean': lt_slb, 'StdDev': sd_slb}, i=inflows_slb[a,R,V,g,b,:])
+                                slb_model.compute_s_c_inflow_driven()
+                                slb_model.compute_o_c_from_s_c()
+                                T['P_6'][a,R,V,b,0,:] += slb_model.s_c.sum(axis=1)
+                                outflows_slb[a,R,V,g,b,:] = slb_model.o_c.sum(axis=1)
+                                T['SLB_deg'][a,R,V,b,:] += (slb_model.s_c * degradation[b,:,:]).sum(axis=1)
+                                T['SLB_cap'][a,R,V,b,:] += slb_model.s_c @ capacity[b,0,:]
+            ### Material layer
+            T['E_3']   = np.einsum('aVgsbpt,gbpe->aVpet', T['P_3'], mat)
+            T['E_1_3'] = np.einsum('aVgsbpc,gbpe->aVpec', T['P_1_3'], mat)
+            T['E_2_3'] = np.einsum('aVgsbpc,gbpe->aVpec', T['P_2_3'], mat)
+            T['E_3_4'] = np.einsum('aVgsbpt,gbpe->aVpet', T['P_3_4'], mat)
+            T['E_4_5'] = T['E_3_4']
+            T['E_3_5'] = np.zeros_like(T['E_3_4']) # Failed batteries (P_3_5) are not modelled
+            T['E_5_6'] = np.zeros((Na, NR, NV, Np, Ne, Nt))
+            T['E_5_6'][:,:,:,0] = np.einsum('aRVgbt,gbe->aRVet', inflows_slb, mat[:,:,0,:])
+            # Battery parts going directly to recycling: Total outflows minus reuse
+            T['E_5_8'] = np.einsum('aVgsbpt,gbpe->aVpet', T['P_3_4'], mat)[:,None] - T['E_5_6']
+            T['E_6_7'] = np.zeros((Na, NR, NV, Np, Ne, Nt))
+            T['E_6_7'][:,:,:,0] = np.einsum('aRVgbt,gbe->aRVet', outflows_slb, mat[:,:,0,:])
+            T['E_7_8'] = T['E_6_7']
+            T['E_8_1'] = np.einsum('eh,aRVpet->aRVpeht', eff, T['E_7_8'] + T['E_5_8'])
+            # Solving recycling loop z,S,a,R,V,r,p,e,h,t
+            T['E_0_1'] = T['E_2_3'][:,None,:,:,:,None,:] - T['E_8_1']
+            for name in outputs:
+                key = tuple(z if i == 'z' else S if i == 'S' else r if i == 'r' else slice(None) for i in _indices(name))
+                results[name][key] = T[name]
+    return results
+
+def save_model_outputs(results, suffix):
+    '''Saves the results needed by the plotting functions, e.g. E_0_1 as E01<suffix>.npy'''
+    for name, values in results.items():
+        if name in COHORT_AGGREGATES:
+            continue
+        np.save(os.path.join(model_output_path, name.replace('_', '') + suffix), values)
 
 #%%
-'''
-Since the batteries are moving from being used in transport to being used in stationary storage, the "lifetime" is no longer the same. 
-In transportation, we define the lifetime to be the time that the battery is still useful for that purpose, which is widely considered
-to be until it reaches 80% of its initial capacity. The distribution of the lifetime helps us account for batteries that are more 
-intensely used than others, but by the time of outflow they should all have more or less the same capacity of around 80%. 
-
-Therefore, the remaining second life can be approximated with a normal distribution that would have an initial capacity of 80% and would
-follow its own degradation curve.  
-'''
-# Computing SLB stock after aggregating inflows
-Model_slb                                                       = pcm.ProductComponentModel(t = range(0,Nt),  lt_cm = {'Type': 'Normal', 'Mean': lt_cm, 'StdDev': sd_cm})
-lt_slb                               = np.array([6]) # We could have different lifetimes for the different chemistries
-sd_slb                               = np.array([2]) 
-inflows                             = np.zeros((Nz,NS, Na, NR, NV,Ng,Nb, Nt))
-inflows = np.einsum('zSaRVgbtc->zSaRVgbt',MaTrace_System.FlowDict['P_5_6'].Values[:,:,:,:,:,r,:,:,0,:,:])
-for z in range(Nz):
-    for S in range(NS):
-        for a in range(Na):
-            for R in range(NR):
-                for b in range(Nb):
-                    for V in range(NV):
-                        for g in [1,2]: # Only BEV, PHEV
-                            slb_model                        = dsm.DynamicStockModel(t=range(0,Nt), lt={'Type': 'Normal', 'Mean': lt_slb, 'StdDev': sd_slb}, i=inflows[z,S,a,R,V,g,b,:])
-                            slb_model.compute_s_c_inflow_driven()
-                            slb_model.compute_o_c_from_s_c()
-                            slb_model.compute_stock_total()
-                            MaTrace_System.StockDict['P_C_6'].Values[z,S,a,R,V,r,g,b,0,:,:] = slb_model.s_c.copy()
-                            MaTrace_System.FlowDict['P_6_7'].Values[z,S,a,R,V,r,g,b,0,:,:] = slb_model.o_c.copy()
-
-#%%
-# Compute total stock
-for a in range(Na):
-    MaTrace_System.StockDict['P_6'].Values[:,:,a,:,:,r,:,0,:]         = np.einsum('zSRVgbtc->zSRVbt', MaTrace_System.StockDict['P_C_6'].Values[:,:,a,:,:,r,:,:,0,:,:])
-    MaTrace_System.FlowDict['P_7_8'].Values[:,:,a,:,:,r,:,:,0,:,:]                  = MaTrace_System.FlowDict['P_6_7'].Values[:,:,a,:,:,r,:,:,0,:,:]
-    # Calculate battery parts going directly to recycling: Total outflows minus reuse
-    for R in range(NR):
-        MaTrace_System.FlowDict['P_5_8'].Values[:,:,a,R,:,r,:,:,:,:,:]            =  np.einsum('zSVgsbptc->zSVgbptc', MaTrace_System.FlowDict['P_3_4_tc'].Values[:,:,a,:,r,:,:,:,:,:,:]) - MaTrace_System.FlowDict['P_5_6'].Values[:,:,a,R,:,r,:,:,:,:,:]
-
-#%%
-### Material layer
-for z in range(Nz):
-    # for S in range(NS):
-        for a in range(Na):
-            MaTrace_System.StockDict['E_3'].Values[z,:,a,:,r,:,:,:]           = np.einsum('SVgsbpt,gbpe->SVpet', MaTrace_System.StockDict['P_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:])
-            MaTrace_System.FlowDict['E_1_3'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpc,gbpe->SVpec', MaTrace_System.FlowDict['P_1_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_2_3'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpc,gbpe->SVpec', MaTrace_System.FlowDict['P_2_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_3_4'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpt,gbpe->SVpet', MaTrace_System.FlowDict['P_3_4'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_4_5'].Values[z,:,a,:,r,:,:,:]          = MaTrace_System.FlowDict['E_3_4'].Values[z,:,a,:,r,:,:,:]
-            MaTrace_System.FlowDict['E_3_5'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbptc,gbpe->SVpet', MaTrace_System.FlowDict['P_3_5'].Values[z,:,a,:,r,:,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_5_6'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_5_6'].Values[z,:,a,:,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_5_8'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_5_8'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_6_7'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_6_7'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_7_8'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_7_8'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-            MaTrace_System.FlowDict['E_8_1'].Values[z,:,a,:,:,r,:,:,:,:]      = np.einsum('eh, SRVpet->SRVpeht', MaTrace_System.ParameterDict['Recycling_efficiency'].Values[:,:], (MaTrace_System.FlowDict['E_7_8'].Values[z,:,a,:,:,r,:,:,:] + MaTrace_System.FlowDict['E_5_8'].Values[z,:,a,:,:,r,:,:,:]))
-            for R in range(NR):
-                for h in range(Nh):
-                    MaTrace_System.FlowDict['E_0_1'].Values[z,:,a,R,:,r,:,:,h,:] =  MaTrace_System.FlowDict['E_2_3'].Values[z,:,a,:,r,:,:,:] - MaTrace_System.FlowDict['E_8_1'].Values[z,:,a,R,:,r,:,:,h,:]# +MaTrace_System.FlowDict['E_1_3'].Values[z,:,a,:,r,:,:,:] # Solving recycling loop z,S,a,R,V,r,p,e,h,t
+# Baseline run: fills MaTrace_System
+baseline = run_model()
+for name, values in baseline.items():
+    if name in MaTrace_System.FlowDict:
+        MaTrace_System.FlowDict[name].Values = values
+    elif name in MaTrace_System.StockDict:
+        MaTrace_System.StockDict[name].Values = values
+cohort_aggregates = {name: baseline[name] for name in COHORT_AGGREGATES}
+del baseline
+MaTrace_System.Initialize_FlowValues()  # Assign empty arrays to the remaining flows (filled by calculate_capacities)
+MaTrace_System.Initialize_StockValues() # Assign empty arrays to the remaining stocks
 
 # save results
-
-np.save(os.path.join(model_output_path, 'E01_base'), MaTrace_System.FlowDict['E_0_1'].Values[:,:,:,:,:,:,:,:,:,:])
-np.save(os.path.join(model_output_path, 'E81_base'), MaTrace_System.FlowDict['E_8_1'].Values[:,:,:,:,:,:,:,:,:,:])
-np.save(os.path.join(model_output_path, 'E13_base'), MaTrace_System.FlowDict['E_1_3'].Values[:,:,:,:,:,:,:,:])
-np.save(os.path.join(model_output_path, 'E23_base'), MaTrace_System.FlowDict['E_2_3'].Values[:,:,:,:,:,:,:,:])
+save_model_outputs({name: (MaTrace_System.FlowDict[name].Values) for name in ['E_0_1', 'E_8_1', 'E_1_3', 'E_2_3']}, '_base')
 
 # %%
 # Import values from long lifetime and battery reuse and replacement scenarios. They are computed in the functions below. 
@@ -6318,7 +6303,7 @@ def export_slb_stock():
     # Calculate capacity
     # z,S,a,R,V,r,t
     r=5
-    MaTrace_System.StockDict['C_6'].Values[:,:,:,:,:,r,:,:] = np.einsum('zSaRVgbtc,btc->zSaRVbt',MaTrace_System.StockDict['P_C_6'].Values[:,:,:,:,:,r,:,:,0,:,:], MaTrace_System.ParameterDict['Degradation'].Values[:,:,:])
+    MaTrace_System.StockDict['C_6'].Values[:,:,:,:,:,r,:,:] = cohort_aggregates['SLB_deg'] # P_C_6 weighted by Degradation, summed over g and c
     z,S,a,R,V,b,t = pd.core.reshape.util.cartesian_product(
     [
         IndexTable.Classification[IndexTable.index.get_loc("Stock_Scenarios")].Items,
@@ -6448,12 +6433,10 @@ def calculate_capacities():
     v2g = 0.5
     parked = 0.5
     cap_av = 0.5
-    MaTrace_System.StockDict['C_3'].Values[:,:,:,:,r,:,:] = v2g * parked * cap_av * np.einsum('zSaVgsbtc,bc->zSaVgt', MaTrace_System.StockDict['B_C_3'].Values[:,:,:,:,r,:,:,:,:,:], \
-        MaTrace_System.ParameterDict['Capacity'].Values[:,0,:])
+    MaTrace_System.StockDict['C_3'].Values[:,:,:,:,r,:,:] = v2g * parked * cap_av * cohort_aggregates['V2G_cap'] # B_C_3 times Capacity, summed over s, b and c
     # Assume that all SLBs are equally degraded to 70% of original capacity
     deg = 0.7
-    MaTrace_System.StockDict['C_6'].Values[:,:,:,:,:,r,:,:] = deg * np.einsum('zSaRVgbtc,bc->zSaRVbt', MaTrace_System.StockDict['P_C_6'].Values[:,:,:,:,:,r,:,:,0,:,:], \
-        MaTrace_System.ParameterDict['Capacity'].Values[:,0,:])
+    MaTrace_System.StockDict['C_6'].Values[:,:,:,:,:,r,:,:] = deg * cohort_aggregates['SLB_cap'] # P_C_6 times Capacity, summed over g and c
 
     # Plot results
     '''
@@ -6500,372 +6483,15 @@ def calculate_capacities():
     fig.savefig(os.path.join(results_path, 'overview', 'capacities'))
 
 def model_case_6():
-    ########## This scenario should only be run to get the values with battery reuse and replacement
-    replacement_rate = 0.8
-    reuse_rate = 0.8
-    lt_cm  = np.array([12])
-    sd_cm  = np.array([5])
-
-
-    r=5 #choose the regions to be calculated-. 5 is GLOBAL
-    cap = np.zeros((NS, Nr, Ng, Ns, Nb, Nt))
-    for z in range(Nz):
-            for S in range(NS):
-                for g in [0,1,2,3]:
-                    # Define model parameters
-                    Model   =   pcm.ProductComponentModel(t = range(0,Nt), s_pr = MaTrace_System.ParameterDict['Vehicle_stock'].Values[z,r,:]/1000, lt_pr = {'Type': 'Normal', 'Mean': np.array([16]), 'StdDev': np.array([4]) }, \
-                        lt_cm = {'Type': 'Normal', 'Mean': lt_cm, 'StdDev': sd_cm}, replacement_coeff=replacement_rate, reuse_coeff=reuse_rate)
-                    # Compute stock dynamics
-                    Model.multiple_stocks(shares= MaTrace_System.ParameterDict['Drive_train_shares'].Values[S,:,:])
-                    '''
-                    Since all the stock dynamics are calculated in the multiple_stocks model, we need to assign the correct
-                    values to each drive train. 
-                    '''
-                    # Assign values to BEVs
-                    if g == 1: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc1_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i1_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc1_pr.copy())
-                    
-                        # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc1_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i1_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]
-                    # Assign values to PHEVs
-                    if g == 2: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc3_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i3_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc3_pr.copy())
-                    
-                        # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc3_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i3_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]          
-                    # Assign values to ICEs
-                    if g == 0: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc2_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i2_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc2_pr.copy())
-                    
-                        # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc2_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i2_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]
-                    # Assign values to OTH
-                    if g == 3: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc4_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i4_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc4_pr.copy())
-                    
-                        #Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc4_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i4_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]         
-                    
-                    MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:]   = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:])
-                    MaTrace_System.FlowDict['M_3_4'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbtc->aVsbt', MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:])
-                    # Batteries after vehicle has been dismantled
-                    MaTrace_System.FlowDict['M_4_5'].Values[z,S,:,:,r,g,:,:,:,:]      = MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] 
-                    # Battery by weight layer: Multiply the numbers by the weight factor for each chemistry and size
-                    # Stocks
-                    MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('sb,aVsbtc->aVsbtc', MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:] , MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    MaTrace_System.StockDict['B_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    MaTrace_System.FlowDict['B_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbt,sb->aVsbt', MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                    MaTrace_System.FlowDict['B_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbt,sb->aVsbt', MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                    MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:]   = np.einsum('aVsbtc,sb->aVsbtc', MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                    MaTrace_System.FlowDict['B_3_4'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbtc->aVsbt', MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] )
-                    MaTrace_System.FlowDict['B_4_5'].Values[z,S,:,:,r,g,:,:,:,:]      = MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] 
-                
-                    ### Battery parts layer
-                    MaTrace_System.StockDict['P_C_3'].Values[z,S,:,:,r,g,:,:,:,:,:]   = np.einsum('sbp,aVsbtc->aVsbptc', MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:] , MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    MaTrace_System.StockDict['P_3'].Values[z,S,:,:,r,g,:,:,:,:]       = np.einsum('aVsbptc->aVsbpt', MaTrace_System.StockDict['P_C_3'].Values[z,S,:,:,r,g,:,:,:,:,:])
-                    MaTrace_System.FlowDict['P_1_3'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbc,sbp->aVsbpc', MaTrace_System.FlowDict['B_1_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:]) 
-                    MaTrace_System.FlowDict['P_2_3'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbc,sbp->aVsbpc', MaTrace_System.FlowDict['B_2_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:]) 
-                    MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:] = np.einsum('aVsbtc,sbp->aVsbptc', MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:])
-                    MaTrace_System.FlowDict['P_3_4'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbptc->aVsbpt', MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:])
-                    MaTrace_System.FlowDict['P_4_5'].Values[z,S,:,:,r,g,:,:,:,:,:]    = MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:]
-                    
-                    '''
-                    We calculate the flows of battery modules into reuse. Sicne the casing and other battery parts are assumed to go directly into recyling, 
-                    we just write this loop for the modules with index 0 and separately define that all other battery parts go to recycling. 
-                    We also consider batteries that caused vehicle outflows, as the requirements here are lower. 
-
-                    '''
-                    # Calculate inflows to SLB only for the modules. We consider batteries that came from failed vehicles as well
-                    MaTrace_System.FlowDict['P_5_6'].Values[z,S,:,:,:,r,g,:,0,:,:]  = np.einsum('Rbt,aVsbtc->aRVbtc', MaTrace_System.ParameterDict['Reuse_rate'].Values[:,:,:], \
-                        MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,0,:,:]) 
-
-    '''
-    Since the batteries are moving from being used in transport to being used in stationary storage, the "lifetime" is no longer the same. 
-    In transportation, we define the lifetime to be the time that the battery is still useful for that purpose, which is widely considered
-    to be until it reaches 80% of its initial capacity. The distribution of the lifetime helps us account for batteries that are more 
-    intensely used than others, but by the time of outflow they should all have more or less the same capacity of around 80%. 
-
-    Therefore, the remaining second life can be approximated with a normal distribution that would have an initial capacity of 80% and would
-    follow its own degradation curve.  
-    '''
-    # Computing SLB stock after aggregating inflows
-    Model_slb                                                       = pcm.ProductComponentModel(t = range(0,Nt),  lt_cm = {'Type': 'Normal', 'Mean': lt_cm, 'StdDev': sd_cm})
-    lt_slb                               = np.array([6]) # We could have different lifetimes for the different chemistries
-    sd_slb                               = np.array([2]) 
-    inflows                             = np.zeros((Nz,NS, Na, NR, NV,Ng,Nb, Nt))
-    inflows = np.einsum('zSaRVgbtc->zSaRVgbt',MaTrace_System.FlowDict['P_5_6'].Values[:,:,:,:,:,r,:,:,0,:,:])
-    for z in range(Nz):
-        for S in range(NS):
-            for a in range(Na):
-                for R in range(NR):
-                    for b in range(Nb):
-                        for V in range(NV):
-                            for g in [1,2]: # Only BEV, PHEV
-                                slb_model                        = dsm.DynamicStockModel(t=range(0,Nt), lt={'Type': 'Normal', 'Mean': lt_slb, 'StdDev': sd_slb}, i=inflows[z,S,a,R,V,g,b,:])
-                                slb_model.compute_s_c_inflow_driven()
-                                slb_model.compute_o_c_from_s_c()
-                                slb_model.compute_stock_total()
-                                MaTrace_System.StockDict['P_C_6'].Values[z,S,a,R,V,r,g,b,0,:,:] = slb_model.s_c.copy()
-                                MaTrace_System.FlowDict['P_6_7'].Values[z,S,a,R,V,r,g,b,0,:,:] = slb_model.o_c.copy()
-
-    # Compute total stock
-    for a in range(Na):
-        MaTrace_System.StockDict['P_6'].Values[:,:,a,:,:,r,:,0,:]         = np.einsum('zSRVgbtc->zSRVbt', MaTrace_System.StockDict['P_C_6'].Values[:,:,a,:,:,r,:,:,0,:,:])
-        MaTrace_System.FlowDict['P_7_8'].Values[:,:,a,:,:,r,:,:,0,:,:]                  = MaTrace_System.FlowDict['P_6_7'].Values[:,:,a,:,:,r,:,:,0,:,:]
-        # Calculate battery parts going directly to recycling: Total outflows minus reuse
-        for R in range(NR):
-            MaTrace_System.FlowDict['P_5_8'].Values[:,:,a,R,:,r,:,:,:,:,:]            =  np.einsum('zSVgsbptc->zSVgbptc', MaTrace_System.FlowDict['P_3_4_tc'].Values[:,:,a,:,r,:,:,:,:,:,:]) - MaTrace_System.FlowDict['P_5_6'].Values[:,:,a,R,:,r,:,:,:,:,:]
-
-    ### Material layer
-    for z in range(Nz):
-        # for S in range(NS):
-            for a in range(Na):
-                MaTrace_System.StockDict['E_3'].Values[z,:,a,:,r,:,:,:]           = np.einsum('SVgsbpt,gbpe->SVpet', MaTrace_System.StockDict['P_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:])
-                MaTrace_System.FlowDict['E_1_3'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpc,gbpe->SVpec', MaTrace_System.FlowDict['P_1_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_2_3'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpc,gbpe->SVpec', MaTrace_System.FlowDict['P_2_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_3_4'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpt,gbpe->SVpet', MaTrace_System.FlowDict['P_3_4'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_4_5'].Values[z,:,a,:,r,:,:,:]          = MaTrace_System.FlowDict['E_3_4'].Values[z,:,a,:,r,:,:,:]
-                MaTrace_System.FlowDict['E_3_5'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbptc,gbpe->SVpet', MaTrace_System.FlowDict['P_3_5'].Values[z,:,a,:,r,:,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_5_6'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_5_6'].Values[z,:,a,:,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_5_8'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_5_8'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_6_7'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_6_7'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_7_8'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_7_8'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_8_1'].Values[z,:,a,:,:,r,:,:,:,:]      = np.einsum('eh, SRVpet->SRVpeht', MaTrace_System.ParameterDict['Recycling_efficiency'].Values[:,:], (MaTrace_System.FlowDict['E_7_8'].Values[z,:,a,:,:,r,:,:,:] + MaTrace_System.FlowDict['E_5_8'].Values[z,:,a,:,:,r,:,:,:]))
-                for R in range(NR):
-                    for h in range(Nh):
-                        MaTrace_System.FlowDict['E_0_1'].Values[z,:,a,R,:,r,:,:,h,:] =  MaTrace_System.FlowDict['E_2_3'].Values[z,:,a,:,r,:,:,:] - MaTrace_System.FlowDict['E_8_1'].Values[z,:,a,R,:,r,:,:,h,:]# +MaTrace_System.FlowDict['E_1_3'].Values[z,:,a,:,r,:,:,:] # Solving recycling loop z,S,a,R,V,r,p,e,h,t
-
-    np.save(os.path.join(model_output_path, 'E01_case6'), MaTrace_System.FlowDict['E_0_1'].Values[:,:,:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'E81_case6'), MaTrace_System.FlowDict['E_8_1'].Values[:,:,:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'E13_case6'), MaTrace_System.FlowDict['E_1_3'].Values[:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'E23_case6'), MaTrace_System.FlowDict['E_2_3'].Values[:,:,:,:,:,:,:,:])
+    '''Battery reuse and replacement scenario: saves E01_case6, E81_case6, E13_case6 and E23_case6. MaTrace_System is not changed.'''
+    results = run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0.8, reuse_rate=0.8,
+                        outputs=['E_0_1', 'E_8_1', 'E_1_3', 'E_2_3'])
+    save_model_outputs(results, '_case6')
 
 def model_long_lt():
-    lt_cm  = np.array([16])
-    sd_cm  = np.array([5])
-    replacement_rate = 0
-    reuse_rate = 0
-    r=5 #choose the regions to be calculated-. 5 is GLOBAL
-    cap = np.zeros((NS, Nr, Ng, Ns, Nb, Nt))
-    for z in range(Nz):
-            for S in range(NS):
-                for g in [0,1,2,3]:
-                    # Define model parameters
-                    Model   =   pcm.ProductComponentModel(t = range(0,Nt), s_pr = MaTrace_System.ParameterDict['Vehicle_stock'].Values[z,r,:]/1000, lt_pr = {'Type': 'Normal', 'Mean': np.array([16]), 'StdDev': np.array([4]) }, \
-                        lt_cm = {'Type': 'Normal', 'Mean': lt_cm, 'StdDev': sd_cm}, replacement_coeff=replacement_rate, reuse_coeff=reuse_rate)
-                    # Compute stock dynamics
-                    Model.multiple_stocks(shares= MaTrace_System.ParameterDict['Drive_train_shares'].Values[S,:,:])
-                    '''
-                    Since all the stock dynamics are calculated in the multiple_stocks model, we need to assign the correct
-                    values to each drive train. 
-                    '''
-                    # Assign values to BEVs
-                    if g == 1: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc1_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i1_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc1_pr.copy())
-                    
-                        # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc1_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i1_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]
-                    # Assign values to PHEVs
-                    if g == 2: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc3_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i3_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc3_pr.copy())
-                    
-                        # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc3_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i3_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]          
-                    # Assign values to ICEs
-                    if g == 0: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc2_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i2_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc2_pr.copy())
-                    
-                        # Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc2_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i2_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]
-                    # Assign values to OTH
-                    if g == 3: 
-                        # Calculate vehicle flows
-                        MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:]             = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] ,Model.sc4_pr.copy())
-                        MaTrace_System.StockDict['S_3'].Values[z,S,:,r,g,:,:]                 = np.einsum('Vstc->Vst', MaTrace_System.StockDict['S_C_3'].Values[z,S,:,r,g,:,:,:])
-                        MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:]              = np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:],Model.i4_pr.copy())
-                        MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:]              = np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], Model.oc4_pr.copy())
-                    
-                        #Battery chemistry layer: Here we use the battery stock instead of the vehicle stock
-                        MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,tc->Vstc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:] \
-                            ,Model.sc4_cm.copy()))
-                        MaTrace_System.StockDict['M_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                        # Battery inflows within car
-                        MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abt,Vst->aVsbt', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] ,MaTrace_System.FlowDict['F_2_3'].Values[z,S,:,r,g,:,:])
-                        # Battery replacements: Total battery inflows minus inflows of batteries in cars
-                        MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('abc,Vsc->aVsbc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , np.einsum('Vsc,c->Vsc', MaTrace_System.ParameterDict['Segment_shares'].Values[:,g,:,:], \
-                            Model.i4_cm.copy())) - MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:]         
-                    
-                    MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:]   = np.einsum('abc,Vstc->aVsbtc', MaTrace_System.ParameterDict['Battery_chemistry_shares'].Values[:,g,:,:] , MaTrace_System.FlowDict['F_3_4'].Values[z,S,:,r,g,:,:,:])
-                    MaTrace_System.FlowDict['M_3_4'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbtc->aVsbt', MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:])
-                    # Batteries after vehicle has been dismantled
-                    MaTrace_System.FlowDict['M_4_5'].Values[z,S,:,:,r,g,:,:,:,:]      = MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] 
-                    # Battery by weight layer: Multiply the numbers by the weight factor for each chemistry and size
-                    # Stocks
-                    MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:]     = np.einsum('sb,aVsbtc->aVsbtc', MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:] , MaTrace_System.StockDict['M_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    MaTrace_System.StockDict['B_3'].Values[z,S,:,:,r,g,:,:,:]         = np.einsum('aVsbtc->aVsbt', MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    MaTrace_System.FlowDict['B_1_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbt,sb->aVsbt', MaTrace_System.FlowDict['M_1_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                    MaTrace_System.FlowDict['B_2_3'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbt,sb->aVsbt', MaTrace_System.FlowDict['M_2_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                    MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:]   = np.einsum('aVsbtc,sb->aVsbtc', MaTrace_System.FlowDict['M_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:], MaTrace_System.ParameterDict['Battery_Weight'].Values[g,:,:])
-                    MaTrace_System.FlowDict['B_3_4'].Values[z,S,:,:,r,g,:,:,:]        = np.einsum('aVsbtc->aVsbt', MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] )
-                    MaTrace_System.FlowDict['B_4_5'].Values[z,S,:,:,r,g,:,:,:,:]      = MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:] 
-                
-                    ### Battery parts layer
-                    MaTrace_System.StockDict['P_C_3'].Values[z,S,:,:,r,g,:,:,:,:,:]   = np.einsum('sbp,aVsbtc->aVsbptc', MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:] , MaTrace_System.StockDict['B_C_3'].Values[z,S,:,:,r,g,:,:,:,:])
-                    MaTrace_System.StockDict['P_3'].Values[z,S,:,:,r,g,:,:,:,:]       = np.einsum('aVsbptc->aVsbpt', MaTrace_System.StockDict['P_C_3'].Values[z,S,:,:,r,g,:,:,:,:,:])
-                    MaTrace_System.FlowDict['P_1_3'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbc,sbp->aVsbpc', MaTrace_System.FlowDict['B_1_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:]) 
-                    MaTrace_System.FlowDict['P_2_3'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbc,sbp->aVsbpc', MaTrace_System.FlowDict['B_2_3'].Values[z,S,:,:,r,g,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:]) 
-                    MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:] = np.einsum('aVsbtc,sbp->aVsbptc', MaTrace_System.FlowDict['B_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:], MaTrace_System.ParameterDict['Battery_Parts'].Values[g,:,:,:])
-                    MaTrace_System.FlowDict['P_3_4'].Values[z,S,:,:,r,g,:,:,:,:]      = np.einsum('aVsbptc->aVsbpt', MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:])
-                    MaTrace_System.FlowDict['P_4_5'].Values[z,S,:,:,r,g,:,:,:,:,:]    = MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,:,:,:]
-                    
-                    '''
-                    We calculate the flows of battery modules into reuse. Sicne the casing and other battery parts are assumed to go directly into recyling, 
-                    we just write this loop for the modules with index 0 and separately define that all other battery parts go to recycling. 
-                    We also consider batteries that caused vehicle outflows, as the requirements here are lower. 
-
-                    '''
-                    # Calculate inflows to SLB only for the modules. We consider batteries that came from failed vehicles as well
-                    MaTrace_System.FlowDict['P_5_6'].Values[z,S,:,:,:,r,g,:,0,:,:]  = np.einsum('Rbt,aVsbtc->aRVbtc', MaTrace_System.ParameterDict['Reuse_rate'].Values[:,:,:], \
-                        MaTrace_System.FlowDict['P_3_4_tc'].Values[z,S,:,:,r,g,:,:,0,:,:]) 
-
-    '''
-    Since the batteries are moving from being used in transport to being used in stationary storage, the "lifetime" is no longer the same. 
-    In transportation, we define the lifetime to be the time that the battery is still useful for that purpose, which is widely considered
-    to be until it reaches 80% of its initial capacity. The distribution of the lifetime helps us account for batteries that are more 
-    intensely used than others, but by the time of outflow they should all have more or less the same capacity of around 80%. 
-
-    Therefore, the remaining second life can be approximated with a normal distribution that would have an initial capacity of 80% and would
-    follow its own degradation curve.  
-    '''
-    # Computing SLB stock after aggregating inflows
-    Model_slb                                                       = pcm.ProductComponentModel(t = range(0,Nt),  lt_cm = {'Type': 'Normal', 'Mean': lt_cm, 'StdDev': sd_cm})
-    lt_slb                               = np.array([6]) # We could have different lifetimes for the different chemistries
-    sd_slb                               = np.array([2]) 
-    inflows                             = np.zeros((Nz,NS, Na, NR, NV,Ng,Nb, Nt))
-    inflows = np.einsum('zSaRVgbtc->zSaRVgbt',MaTrace_System.FlowDict['P_5_6'].Values[:,:,:,:,:,r,:,:,0,:,:])
-    for z in range(Nz):
-        for S in range(NS):
-            for a in range(Na):
-                for R in range(NR):
-                    for b in range(Nb):
-                        for V in range(NV):
-                            for g in [1,2]: # Only BEV, PHEV
-                                slb_model                        = dsm.DynamicStockModel(t=range(0,Nt), lt={'Type': 'Normal', 'Mean': lt_slb, 'StdDev': sd_slb}, i=inflows[z,S,a,R,V,g,b,:])
-                                slb_model.compute_s_c_inflow_driven()
-                                slb_model.compute_o_c_from_s_c()
-                                slb_model.compute_stock_total()
-                                MaTrace_System.StockDict['P_C_6'].Values[z,S,a,R,V,r,g,b,0,:,:] = slb_model.s_c.copy()
-                                MaTrace_System.FlowDict['P_6_7'].Values[z,S,a,R,V,r,g,b,0,:,:] = slb_model.o_c.copy()
-
-    # Compute total stock
-    for a in range(Na):
-        MaTrace_System.StockDict['P_6'].Values[:,:,a,:,:,r,:,0,:]         = np.einsum('zSRVgbtc->zSRVbt', MaTrace_System.StockDict['P_C_6'].Values[:,:,a,:,:,r,:,:,0,:,:])
-        MaTrace_System.FlowDict['P_7_8'].Values[:,:,a,:,:,r,:,:,0,:,:]                  = MaTrace_System.FlowDict['P_6_7'].Values[:,:,a,:,:,r,:,:,0,:,:]
-        # Calculate battery parts going directly to recycling: Total outflows minus reuse
-        for R in range(NR):
-            MaTrace_System.FlowDict['P_5_8'].Values[:,:,a,R,:,r,:,:,:,:,:]            =  np.einsum('zSVgsbptc->zSVgbptc', MaTrace_System.FlowDict['P_3_4_tc'].Values[:,:,a,:,r,:,:,:,:,:,:]) - MaTrace_System.FlowDict['P_5_6'].Values[:,:,a,R,:,r,:,:,:,:,:]
-
-    ### Material layer
-    for z in range(Nz):
-        # for S in range(NS):
-            for a in range(Na):
-                MaTrace_System.StockDict['E_3'].Values[z,:,a,:,r,:,:,:]           = np.einsum('SVgsbpt,gbpe->SVpet', MaTrace_System.StockDict['P_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:])
-                MaTrace_System.FlowDict['E_1_3'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpc,gbpe->SVpec', MaTrace_System.FlowDict['P_1_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_2_3'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpc,gbpe->SVpec', MaTrace_System.FlowDict['P_2_3'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_3_4'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbpt,gbpe->SVpet', MaTrace_System.FlowDict['P_3_4'].Values[z,:,a,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_4_5'].Values[z,:,a,:,r,:,:,:]          = MaTrace_System.FlowDict['E_3_4'].Values[z,:,a,:,r,:,:,:]
-                MaTrace_System.FlowDict['E_3_5'].Values[z,:,a,:,r,:,:,:]          = np.einsum('SVgsbptc,gbpe->SVpet', MaTrace_System.FlowDict['P_3_5'].Values[z,:,a,:,r,:,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_5_6'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_5_6'].Values[z,:,a,:,:,r,:,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_5_8'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_5_8'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_6_7'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_6_7'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_7_8'].Values[z,:,a,:,:,r,:,:,:]        = np.einsum('SRVgbptc,gbpe->SRVpet', MaTrace_System.FlowDict['P_7_8'].Values[z,:,a,:,:,r,:,:,:,:], MaTrace_System.ParameterDict['Materials'].Values[:,:,:,:]) 
-                MaTrace_System.FlowDict['E_8_1'].Values[z,:,a,:,:,r,:,:,:,:]      = np.einsum('eh, SRVpet->SRVpeht', MaTrace_System.ParameterDict['Recycling_efficiency'].Values[:,:], (MaTrace_System.FlowDict['E_7_8'].Values[z,:,a,:,:,r,:,:,:] + MaTrace_System.FlowDict['E_5_8'].Values[z,:,a,:,:,r,:,:,:]))
-                for R in range(NR):
-                    for h in range(Nh):
-                        MaTrace_System.FlowDict['E_0_1'].Values[z,:,a,R,:,r,:,:,h,:] =  MaTrace_System.FlowDict['E_2_3'].Values[z,:,a,:,r,:,:,:] - MaTrace_System.FlowDict['E_8_1'].Values[z,:,a,R,:,r,:,:,h,:]# +MaTrace_System.FlowDict['E_1_3'].Values[z,:,a,:,r,:,:,:] # Solving recycling loop z,S,a,R,V,r,p,e,h,t
-
-    np.save(os.path.join(model_output_path, 'E81_long_lt'), MaTrace_System.FlowDict['E_8_1'].Values[:,:,:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'E01_long_lt'), MaTrace_System.FlowDict['E_0_1'].Values[:,:,:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'E13_long_lt'), MaTrace_System.FlowDict['E_1_3'].Values[:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'E23_long_lt'), MaTrace_System.FlowDict['E_2_3'].Values[:,:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'F23_long_lt'), MaTrace_System.FlowDict['F_2_3'].Values[:,:,:,:,:,:,:])
-    np.save(os.path.join(model_output_path, 'F34_long_lt'), MaTrace_System.FlowDict['F_3_4'].Values[:,:,:,:,:,:,:,:])
+    '''Long battery lifetime scenario: saves E01, E81, E13, E23, F23 and F34 with suffix _long_lt. MaTrace_System is not changed.'''
+    results = run_model(lt_cm_mean=16, lt_cm_sd=5, replacement_rate=0, reuse_rate=0,
+                        outputs=['E_0_1', 'E_8_1', 'E_1_3', 'E_2_3', 'F_2_3', 'F_3_4'])
+    save_model_outputs(results, '_long_lt')
 
 # %%
