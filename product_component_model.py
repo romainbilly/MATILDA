@@ -1725,12 +1725,20 @@ class ProductComponentModel(object):
         self.sc_pr  = np.einsum('tpc->tp', self.s_tpc)
         self.sc_cm  = np.einsum('tpc->tc', self.s_tpc)
 
-    def multiple_stocks(self, max_age_cm_reuse=None, shares=0):
+    def multiple_stocks(self, max_age_cm_reuse=None, shares=0, correct_shares=False):
         '''
         Code for computing stock dynamics of different goods providing same service.
         Useful when the lifetime of those goods is different in a stock-driven model.
+
+        correct_shares: if False (default, behaviour used for the published MATILDA results), the BEV and PHEV
+        rows of shares are renormalised in place, which changes the array passed by the caller, and the PHEV
+        share is divided by the already renormalised BEV share, so BEV and PHEV shares of the EV stock do not
+        add up to 1. If True, shares is not modified and the EV stock is split with BEV/(BEV+PHEV) and
+        PHEV/(BEV+PHEV).
         '''
-        
+        if correct_shares:
+            shares = np.array(shares, dtype=float) # work on a copy, never change the caller's array
+
         if self.s_pr is None:
             raise Exception('No stock specified')
         if self.lt_pr is  None: 
@@ -2043,13 +2051,19 @@ class ProductComponentModel(object):
         Recalculating the flows and stocks to split into BEV and PHEV
         '''
         # Calculate share of PHEV and BEV in EVs
-        for t in range(len(self.t)):
-            if shares[1,t]+shares[2,t] !=0:
-                shares[1,t] = shares[1,t]/(shares[1,t]+shares[2,t])
-                shares[2,t] = shares[2,t]/(shares[1,t]+shares[2,t])
-            else:
-                shares[2,t] = 0
-                shares[1,t] = 0
+        if correct_shares:
+            ev_share = shares[1,:] + shares[2,:]
+            bev_in_ev = np.divide(shares[1,:], ev_share, out=np.zeros_like(ev_share), where=ev_share != 0)
+            phev_in_ev = np.divide(shares[2,:], ev_share, out=np.zeros_like(ev_share), where=ev_share != 0)
+            shares[1,:], shares[2,:] = bev_in_ev, phev_in_ev
+        else:
+            for t in range(len(self.t)):
+                if shares[1,t]+shares[2,t] !=0:
+                    shares[1,t] = shares[1,t]/(shares[1,t]+shares[2,t])
+                    shares[2,t] = shares[2,t]/(shares[1,t]+shares[2,t])
+                else:
+                    shares[2,t] = 0
+                    shares[1,t] = 0
         # Calculate values for PHEVs
         self.sc3_pr  = np.einsum('tp,p->tp', np.einsum('tpc->tp', self.s1_tpc), shares[2,:])
         self.sc3_cm  = np.einsum('tc,c->tc', np.einsum('tpc->tc', self.s1_tpc), shares[2,:])

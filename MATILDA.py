@@ -154,6 +154,14 @@ export_path = os.path.join(results_path, 'exported_data')
 for _folder in [results_path, model_output_path, export_path]:
     os.makedirs(_folder, exist_ok=True)
 
+# Split of the EV stock into BEVs and PHEVs in product_component_model.multiple_stocks():
+#   False (default): behaviour used for the published results. Within a model run, the drive train shares are
+#                    modified at every call of multiple_stocks(), and BEV and PHEV shares of the EV stock do not add up
+#                    to 1. Every run_model() call starts from the input shares, which reproduces the published results.
+#   True:            corrected split, BEV/(BEV+PHEV) and PHEV/(BEV+PHEV), without modifying the input shares.
+# Can also be set with the environment variable MATILDA_CORRECT_DRIVE_TRAIN_SHARES=1.
+CORRECT_DRIVE_TRAIN_SHARES = os.environ.get('MATILDA_CORRECT_DRIVE_TRAIN_SHARES', '0') == '1'
+
 ParameterDict = {}
 mo_start = 0 # set mo for re-reading a certain parameter
 ParameterDict['Vehicle_stock']= msc.Parameter(Name = 'Vehicle_stock',
@@ -515,13 +523,18 @@ r = r_global # region calculated by the model and used by the plotting functions
 # Numbering of the drive trains (ICE, BEV, PHEV, OTH) in the outputs of pcm.ProductComponentModel.multiple_stocks
 DRIVE_TRAIN_MODEL_INDEX = {0: 2, 1: 1, 2: 3, 3: 4}
 
+# Input drive train shares, restored before and after every run_model() call: with the published behaviour,
+# multiple_stocks() modifies them, and the published baseline, replacement and long lifetime results were each
+# computed starting from the input shares.
+DRIVE_TRAIN_SHARES_INPUT = MaTrace_System.ParameterDict['Drive_train_shares'].Values.copy()
+
 def _indices(name):
     if name in COHORT_AGGREGATES:
         return COHORT_AGGREGATES[name].split(',')
     item = MaTrace_System.FlowDict[name] if name in MaTrace_System.FlowDict else MaTrace_System.StockDict[name]
     return item.Indices.split(',')
 
-def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outputs=None):
+def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outputs=None, correct_shares=None):
     '''
     Computes all layers of the model for every vehicle stock (z) and EV penetration (S) scenario, one (z,S) pair at a
     time, for the GLOBAL region. Results are identical to computing the full cohort-resolved system at once, but
@@ -529,9 +542,13 @@ def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outpu
         lt_cm_mean, lt_cm_sd: battery lifetime (normal distribution, years)
         replacement_rate, reuse_rate: battery replacement and reuse coefficients of the product-component model
         outputs: names of the flows/stocks of MaTrace_System and/or of COHORT_AGGREGATES to return
+        correct_shares: split of the EV stock into BEVs and PHEVs, see CORRECT_DRIVE_TRAIN_SHARES (used if None)
     Returns a dictionary {name: array} with the same dimensions as in MaTrace_System (all regions, only
     GLOBAL is filled).
     '''
+    if correct_shares is None:
+        correct_shares = CORRECT_DRIVE_TRAIN_SHARES
+    Mylog.info('run_model: {} split of the EV stock into BEVs and PHEVs'.format('corrected' if correct_shares else 'published'))
     if outputs is None: # everything except the capacity layer, which is filled by calculate_capacities()
         outputs = [name for name in list(MaTrace_System.FlowDict) + list(MaTrace_System.StockDict) + list(COHORT_AGGREGATES)
                    if not name.startswith('C_')]
@@ -543,6 +560,7 @@ def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outpu
     eff, degradation, capacity = P['Recycling_efficiency'].Values, P['Degradation'].Values, P['Capacity'].Values
     lt_slb = np.array([6]) # We could have different lifetimes for the different chemistries
     sd_slb = np.array([2])
+    P['Drive_train_shares'].Values[...] = DRIVE_TRAIN_SHARES_INPUT
     for z in range(Nz):
         for S in range(NS):
             Mylog.info('run_model: stock scenario {}, EV penetration scenario {}'.format(z, S))
@@ -555,12 +573,14 @@ def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outpu
             T['V2G_cap'] = np.zeros((Na, NV, Ng, Nt))
             for g in range(Ng):
                 # Define model parameters and compute stock dynamics.
-                # NOTE: multiple_stocks() renormalises the BEV and PHEV rows of the shares it receives in place, so every
-                # call changes ParameterDict['Drive_train_shares']. To keep the published results, the model is computed
-                # once per drive train and in the same order as in the original code.
-                Model = pcm.ProductComponentModel(t = range(0,Nt), s_pr = P['Vehicle_stock'].Values[z,r,:]/1000, lt_pr = {'Type': 'Normal', 'Mean': np.array([16]), 'StdDev': np.array([4]) }, \
-                    lt_cm = {'Type': 'Normal', 'Mean': np.array([lt_cm_mean]), 'StdDev': np.array([lt_cm_sd])}, replacement_coeff=replacement_rate, reuse_coeff=reuse_rate)
-                Model.multiple_stocks(shares= P['Drive_train_shares'].Values[S,:,:])
+                # NOTE: with the published behaviour (correct_shares=False), multiple_stocks() renormalises the BEV and
+                # PHEV rows of the shares it receives in place, so every call changes ParameterDict['Drive_train_shares'].
+                # To keep the published results, the model is computed once per drive train and in the same order as in
+                # the original code. With correct_shares=True the results are the same for every call.
+                if g == 0 or not correct_shares:
+                    Model = pcm.ProductComponentModel(t = range(0,Nt), s_pr = P['Vehicle_stock'].Values[z,r,:]/1000, lt_pr = {'Type': 'Normal', 'Mean': np.array([16]), 'StdDev': np.array([4]) }, \
+                        lt_cm = {'Type': 'Normal', 'Mean': np.array([lt_cm_mean]), 'StdDev': np.array([lt_cm_sd])}, replacement_coeff=replacement_rate, reuse_coeff=reuse_rate)
+                    Model.multiple_stocks(shares= P['Drive_train_shares'].Values[S,:,:], correct_shares=correct_shares)
                 k = DRIVE_TRAIN_MODEL_INDEX[g]
                 sc_pr, i_pr, oc_pr = getattr(Model, 'sc%d_pr' % k), getattr(Model, 'i%d_pr' % k), getattr(Model, 'oc%d_pr' % k)
                 sc_cm, i_cm = getattr(Model, 'sc%d_cm' % k), getattr(Model, 'i%d_cm' % k)
@@ -639,6 +659,7 @@ def run_model(lt_cm_mean=12, lt_cm_sd=5, replacement_rate=0, reuse_rate=0, outpu
             for name in outputs:
                 key = tuple(z if i == 'z' else S if i == 'S' else r if i == 'r' else slice(None) for i in _indices(name))
                 results[name][key] = T[name]
+    P['Drive_train_shares'].Values[...] = DRIVE_TRAIN_SHARES_INPUT # leave the input data unchanged
     return results
 
 def save_model_outputs(results, suffix):
